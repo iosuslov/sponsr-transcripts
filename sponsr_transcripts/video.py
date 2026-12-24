@@ -13,7 +13,7 @@ import imageio_ffmpeg
 import requests
 from bs4 import BeautifulSoup
 
-from .settings import CACHE, read
+from .settings import CACHE
 
 VIDEO = Path("archive/video")
 PART = CACHE / "parts"
@@ -109,16 +109,32 @@ def tracks(iframe, ref, *, audio_only=False):
     return player, p["meta"]["duration"], result
 
 
+def extract_players(markup):
+    """Preserve iframe order without storing article text, attachments or fallback HTML."""
+    doc = BeautifulSoup(markup, "html.parser")
+    return [
+        {key: frame[key] for key in ("src", "data-url") if key in frame.attrs}
+        for frame in doc.select("iframe")
+    ]
+
+
+def valid_players(players):
+    return isinstance(players, list) and all(
+        isinstance(frame, dict)
+        and frame.keys() <= {"src", "data-url"}
+        and all(isinstance(value, str) for value in frame.values())
+        for frame in players
+    )
+
+
 def jobs(rows):
     for row in rows:
         if not row.get("available"):
             continue
         i = int(row["id"])
-        f = CACHE / f"{i}.json"
-        if not f.exists():
-            raise ValueError(f"Нет данных поста {i}. Выполните scan.")
-        doc = BeautifulSoup((read(f).get("text") or {}).get("text") or "", "html.parser")
-        for n, iframe in enumerate(doc.select("iframe"), 1):
+        if not valid_players(row.get("players")):
+            raise ValueError(f"Повреждены данные поста {i}. Выполните scan.")
+        for n, iframe in enumerate(row["players"], 1):
             key = str(i) if n == 1 else f"{i}_{n}"
             # Keep query parameters in the identity since they can select the recording.
             try:

@@ -4,10 +4,12 @@ import json
 import math
 import re
 import time
+from datetime import date
 from urllib.parse import urljoin
 
-from .selection import catalog
+from .selection import SNAPSHOT_VERSION, catalog
 from .settings import CACHE, settings, workspace_lock, write
+from .video import extract_players, valid_players
 
 
 def extract(html):
@@ -34,34 +36,36 @@ def get(ctx, url):
     raise RuntimeError(f"Sponsr HTTP {response.status}. Проверьте канал и авторизацию.")
 
 
-def save_post(post):
-    # Store only iframe metadata. Do not copy article text or attachments.
-    from bs4 import BeautifulSoup
-
-    markup = (post.get("text") or {}).get("text") or ""
-    frames = BeautifulSoup(markup, "html.parser").select("iframe")
-    fragment = "".join(map(str, frames))
-    write(CACHE / f"{int(post['id'])}.json", dict(text=dict(text=fragment)))
-
-
 def refresh(ctx, cfg):
-    old = {int(r["id"]): r for r in catalog(cfg)} if (CACHE / "signed.json").exists() else {}
+    path = CACHE / "signed.json"
+    old = {int(r["id"]): r for r in catalog(cfg, for_scan=True)} if path.exists() else {}
     rows = {}
     n = 1
     while True:
         html = get(ctx, cfg.url + f"?page={n}")
         data = extract(html)
         feed = data["posts"]
-        if int(feed["page"]) != n:
-            raise ValueError("Pagination error")
         if n == 1:
             total = int(feed["total"])
+            limit = int(feed["limit"])
             project = int(data["project"]["id"])
-        pages = math.ceil(total / int(feed["limit"]))
+            if total <= 0 or limit <= 0:
+                raise ValueError("Неполный каталог")
+            pages = math.ceil(total / limit)
+        if (
+            int(feed["page"]) != n
+            or int(feed["total"]) != total
+            or int(feed["limit"]) != limit
+            or int(data["project"]["id"]) != project
+            or len(feed["list"]) != min(limit, total - len(rows))
+        ):
+            raise ValueError("Pagination error")
         links = re.findall(r'href="(/' + re.escape(cfg.channel) + r'/(\d+)/[^"?]*)"', html)
         urls = {int(i): urljoin(cfg.url, link) for link, i in links}
         for post in feed["list"]:
             i = int(post["id"])
+            if i in rows:
+                raise ValueError(f"Повтор поста {i}. Повторите scan.")
             if int(post["project_id"]) != project:
                 raise ValueError("Project mismatch")
             item = {
@@ -71,36 +75,50 @@ def refresh(ctx, cfg):
             item["url"] = urls.get(i, cfg.url + str(i) + "/")
             if not item["url"].startswith(cfg.url):
                 raise ValueError("Unexpected URL")
+            if item["available"] not in (True, False):
+                raise ValueError(f"Неизвестна доступность поста {i}.")
             rows[i] = item
             if not item["available"]:
                 continue
+            if not isinstance(item["title"], str) or not isinstance(item["date"], str):
+                raise ValueError(f"Неполные данные поста {i}.")
+            # The first ten characters are used as part of the output filename.
+            date.fromisoformat(item["date"][:10])
             if (
-                (CACHE / f"{i}.json").exists()
-                and i in old
+                i in old
                 and old[i].get("available")
                 and old[i].get("date_modified") == item["date_modified"]
+                and valid_players(old[i].get("players"))
             ):
+                item["players"] = old[i]["players"]
                 continue
             if post.get("text_truncated") is not False or not post.get("text"):
                 detail = extract(get(ctx, item["url"]))
                 post = detail["post"]
                 if (
                     int(post["id"]) != i
+                    or (post.get("project_id") is not None and int(post["project_id"]) != project)
+                    or (
+                        post.get("date_modified") is not None
+                        and item["date_modified"] is not None
+                        and post["date_modified"] != item["date_modified"]
+                    )
                     or not post.get("available")
                     or not detail.get("available")
                     or post.get("text_truncated")
                 ):
                     raise ValueError(f"Пост {i} недоступен целиком.")
-            save_post(post)
+            item["players"] = extract_players((post.get("text") or {}).get("text") or "")
         print(f"Страница {n}/{pages} · {len(rows)}/{total}", flush=True)
         if n >= pages:
             break
         n += 1
-    if len(rows) != total or not total:
+    if len(rows) != total:
         raise RuntimeError("Неполный каталог")
     if not any(row["available"] for row in rows.values()):
         raise RuntimeError("Проверьте доступ к каналу.")
-    write(CACHE / "signed.json", dict(expected=total, items=list(rows.values())))
+    # The previous snapshot stays authoritative until the single atomic replacement.
+    write(path, dict(version=SNAPSHOT_VERSION, expected=total, items=list(rows.values())))
     print("Новых постов", len(rows.keys() - old.keys()))
 
 

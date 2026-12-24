@@ -45,27 +45,131 @@ class Workflow(unittest.TestCase):
             text={"text": '<p>private article</p><iframe src="/test"></iframe>'},
         )
 
-    def feed(self, posts):
-        data = {
-            "props": {
-                "pageProps": {
-                    "isAuthorized": True,
-                    "project": {"id": 5},
-                    "posts": {"page": 1, "total": len(posts), "limit": 10, "list": posts},
-                }
-            }
-        }
-        html = '<script id="__NEXT_DATA__">' + json.dumps(data) + "</script>"
-        with patch.object(scan, "get", return_value=html):
+    def response(self, **props):
+        data = {"props": {"pageProps": dict(isAuthorized=True, **props)}}
+        return '<script id="__NEXT_DATA__">' + json.dumps(data) + "</script>"
+
+    def page(self, posts, page=1, total=None, limit=10, project=5):
+        return self.response(
+            project={"id": project},
+            posts=dict(
+                page=page, total=len(posts) if total is None else total, limit=limit, list=posts
+            ),
+        )
+
+    def refresh(self, *responses):
+        with patch.object(scan, "get", side_effect=responses):
             scan.refresh(None, self.cfg)
 
+    def feed(self, posts):
+        self.refresh(self.page(posts))
+
     def test_scan_respects_access_and_scope(self):
-        self.feed([self.post(), self.post(2, "ОТЕ № 1"), self.post(3, available=False)])
-        self.assertEqual([k for k, _, _ in selected(self.cfg)], ["1"])
-        self.assertNotIn("private article", (CACHE / "1.json").read_text("utf8"))
-        self.assertFalse((CACHE / "3.json").exists())
+        post = self.post()
+        post["text"]["text"] += (
+            '<iframe title="private title" data-url="/two">private fallback</iframe>'
+        )
+        self.feed([post, self.post(2, "ОТЕ № 1"), self.post(3, available=False)])
+        self.assertEqual([k for k, _, _ in selected(self.cfg)], ["1", "1_2"])
+        path = CACHE / "signed.json"
+        self.assertNotIn("private", path.read_text("utf8"))
+        self.assertNotIn("players", read(path)["items"][2])
+        self.assertFalse((CACHE / "1.json").exists())
         with self.assertRaises(RuntimeError):
             scan.extract('<script id="__NEXT_DATA__">{"props":{"pageProps":{}}}</script>')
+
+    def test_scan_failure_and_retry_publish_only_complete_snapshots(self):
+        one = dict(self.post(), date_modified=1, text={"text": '<iframe src="/A"></iframe>'})
+        two = dict(self.post(2), date_modified=1)
+        self.feed([one, two])
+        path = CACHE / "signed.json"
+        old = path.read_bytes()
+        one.update(date_modified=2, text={"text": '<iframe src="/B"></iframe>'})
+        two.update(date_modified=2)
+        page = self.page([one, dict(two, text_truncated=True)])
+
+        def current():
+            _, frame, row = selected(self.cfg)[0]
+            return row["date_modified"], frame["src"]
+
+        for detail in (
+            RuntimeError("Sponsr HTTP 503"),
+            self.response(available=True, post=dict(two, date_modified=3)),
+            self.response(available=True, post=dict(two, project_id=8)),
+        ):
+            with self.assertRaises((RuntimeError, ValueError)):
+                self.refresh(page, detail)
+            self.assertEqual(path.read_bytes(), old)
+            self.assertEqual(current(), (1, "/A"))
+        detail = self.response(available=True, post=two)
+        with (
+            patch.object(Path, "replace", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.refresh(page, detail)
+        self.assertEqual(path.read_bytes(), old)
+        self.assertEqual(current(), (1, "/A"))
+        self.refresh(page, detail)
+        self.assertEqual(current(), (2, "/B"))
+
+    def test_pagination_preserves_previous_snapshot_until_complete(self):
+        self.feed([self.post()])
+        path = CACHE / "signed.json"
+        old = path.read_bytes()
+        first = self.page([self.post(2), self.post(3, available=False)], total=3, limit=2)
+        for last in (
+            self.page([], 2, 3, 2),
+            self.page([self.post(4)], 2, 4, 2),
+            self.page([self.post(4)], 2, 3, 3),
+            self.page([self.post(4)], 1, 3, 2),
+            self.page([self.post(4)], 2, 3, 2, project=7),
+            self.page([self.post(2)], 2, 3, 2),
+        ):
+            with self.assertRaises(ValueError):
+                self.refresh(first, last)
+            self.assertEqual(path.read_bytes(), old)
+        self.refresh(first, self.page([self.post(4)], 2, 3, 2))
+        self.assertEqual([k for k, _, _ in selected(self.cfg)], ["2", "4"])
+
+    def test_missing_post_metadata_preserves_previous_snapshot(self):
+        self.feed([self.post()])
+        old = (CACHE / "signed.json").read_bytes()
+        for key in ("available", "title", "date"):
+            with self.subTest(key=key):
+                post = self.post(2)
+                del post[key]
+                with self.assertRaises(ValueError):
+                    self.feed([self.post(), post])
+                self.assertEqual((CACHE / "signed.json").read_bytes(), old)
+        with self.assertRaises(ValueError):
+            self.feed([dict(self.post(), date="../bad")])
+        self.assertEqual((CACHE / "signed.json").read_bytes(), old)
+        self.feed([self.post(), dict(id=2, project_id=5, available=False)])
+        self.assertEqual([k for k, _, _ in selected(self.cfg)], ["1"])
+
+    def test_legacy_snapshot_remains_readable_until_migration(self):
+        path = CACHE / "signed.json"
+        legacy = CACHE / "1.json"
+        post = dict(self.post(), date_modified=4)
+        row = dict(post, url=self.cfg.url + "1/")
+        row.pop("text")
+        write(path, dict(expected=1, items=[row]))
+        write(legacy, {"text": {"text": '<iframe src="/old"></iframe>'}})
+        old = legacy.read_bytes()
+        with self.assertRaises(RuntimeError):
+            self.refresh(self.page([dict(post, text_truncated=True)]), RuntimeError("HTTP 503"))
+        self.assertEqual(selected(self.cfg)[0][1]["src"], "/old")
+        self.feed([post])
+        self.assertEqual(legacy.read_bytes(), old)
+        self.assertEqual(selected(self.cfg)[0][1]["src"], "/test")
+        snapshot = read(path)
+        del snapshot["items"][0]["players"]
+        write(path, snapshot)
+        with self.assertRaises(ValueError):
+            selected(self.cfg)
+        self.feed([post])
+        self.assertEqual([k for k, _, _ in selected(self.cfg)], ["1"])
+        self.assertEqual(selected(self.cfg)[0][1]["src"], "/test")
 
     def cache_speech(self, name, text="Добрый день."):
         for folder, data in (
