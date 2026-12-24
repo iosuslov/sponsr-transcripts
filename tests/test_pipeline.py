@@ -1,3 +1,4 @@
+import json
 import tempfile
 import threading
 import time
@@ -216,6 +217,77 @@ class Pipeline(unittest.TestCase):
                 ):
                     self.fail()
             fetch.assert_not_called()
+
+    def test_estimates_skip_damaged_or_invalid_hints(self):
+        name = "1-demo.json"
+        for folder in ("durations", "turns", "sizes"):
+            (p.CACHE / folder).mkdir()
+        path = p.CACHE / "durations" / name
+        turns = p.CACHE / "turns" / name
+        sizes = p.CACHE / "sizes" / name
+        turns.write_text('{"duration": 4.2}')
+        sizes.write_text('{"seconds": 13}')
+        for broken in ("{", "[]", "null", "[" * 2000):
+            path.write_text(broken)
+            self.assertEqual(p.estimate(job(1)), 5)
+        for value in (None, False, True, "5", {}, [], -5, 0, float("nan"), float("inf")):
+            with self.subTest(value=value):
+                path.write_text(json.dumps({"seconds": value}))
+                self.assertEqual(p.estimate(job(1)), 5)
+        turns.write_text("{")
+        self.assertEqual(p.estimate(job(1)), 13)
+        sizes.write_bytes(b"\xff")
+        self.assertEqual(p.estimate(job(1, "10.2")), 12)
+        for bad in (False, True, "NaN", "inf", "bad", {}, [], -10, 0, None):
+            self.assertEqual(p.estimate(job(1, bad)), 7200)
+        self.assertEqual(p.estimate(job(1, p.MAX_SECONDS)), p.MAX_SECONDS)
+        self.assertGreater(p.estimate(job(1, p.MAX_SECONDS + 0.1)), p.MAX_SECONDS)
+        path.write_text(json.dumps({"seconds": 10**400}))
+        self.assertGreater(p.estimate(job(1)), p.MAX_SECONDS)
+
+    def test_atomic_duration_write_failure_is_local(self):
+        path = p.CACHE / "durations" / "0-demo.json"
+        path.parent.mkdir()
+        path.write_text('{"seconds": 1}')
+
+        def prep(item):
+            if item.key == "0":
+                src.check_duration(10, item.seconds)
+
+        with patch.object(Path, "replace", side_effect=PermissionError) as replace:
+            self.simulate(2, prep, lambda *_: None, lambda *_: None)
+        replace.assert_called_once_with(path)
+        self.assertEqual(path.read_text(), '{"seconds": 1}')
+        self.assertEqual(self.done, ["1"])
+        self.assertEqual(len(self.errors), 1)
+        self.assertEqual(self.errors[0][0], "0")
+        self.assertIsInstance(self.errors[0][1], PermissionError)
+
+    def test_cached_turns_resize_or_fail_before_changing_reservation(self):
+        for folder in ("durations", "words", "turns"):
+            (p.CACHE / folder).mkdir()
+        for i, seconds in enumerate((p.MAX_SECONDS, p.MAX_SECONDS + 1, float("nan"), True)):
+            name = f"{i}-demo.json"
+            (p.CACHE / "durations" / name).write_text('{"seconds": 1}')
+            (p.CACHE / "words" / name).write_text("{}")
+            (p.CACHE / "turns" / name).write_text(json.dumps({"duration": seconds}))
+        with patch.object(p, "recording") as record:
+            p.run_pass(
+                [job(i) for i in range(4)],
+                self.active,
+                None,
+                0,
+                lambda k, _, seconds, mode: self.done.append((k, seconds)),
+                lambda k, exc: self.errors.append((k, str(exc))),
+                lambda: None,
+            )
+        record.assert_not_called()
+        self.assertFalse(self.active)
+        self.assertEqual(self.done, [("0", p.MAX_SECONDS)])
+        self.assertEqual(p.estimate(job(0)), p.MAX_SECONDS)
+        self.assertEqual(
+            dict(self.errors), {"1": "duration-limit", "2": "bad-duration", "3": "bad-duration"}
+        )
 
     def test_room_for_six(self):
         active = {}

@@ -288,6 +288,47 @@ class Workflow(unittest.TestCase):
         (OUT / "2026-01-01_1.txt").write_text("damaged", encoding="utf8")
         self.assertEqual(verify(), 1)
 
+    def test_broken_duration_does_not_block_resume(self):
+        record = self.offline_queue()
+        self.feed([self.post(), self.post(2)])
+        first, second = selected(self.cfg)
+        self.cache_speech(cache_key("1", first[2]), "A")
+        name = cache_key("2", second[2])
+        path = CACHE / "durations" / f"{name}.json"
+        path.parent.mkdir()
+        path.write_text("{")
+        for _ in range(2):
+            self.assertEqual(queue.run_queue(resume=True), 1)
+            state = read(STATE)
+            self.assertEqual(state["state"], "incomplete")
+            self.assertEqual(set(state["done"]), {"1"})
+            self.assertEqual(state["errors"], {"2": "offline"})
+            self.assertIn("\nA\n", (OUT / "2026-01-01_1.txt").read_text("utf8"))
+            self.assertEqual(path.read_text(), "{")
+
+        # The missing speech becomes available. No manual repair of durations.
+        self.cache_speech(name, "B")
+        record.reset_mock()
+        self.assertEqual(queue.run_queue(resume=True), 0)
+        self.assertEqual(read(path), {"seconds": 2})
+        self.assertIsNone(verify())
+        self.assertEqual(queue.run_queue(resume=True), 0)
+        record.assert_not_called()
+
+    def test_oversized_recording_recovers_duration_once_across_resumes(self):
+        record = self.offline_queue()
+        record.side_effect = speech_source.LongerRecording(pipeline.MAX_SECONDS + 0.1)
+        self.feed([self.post()])
+        name = cache_key("1", selected(self.cfg)[0][2])
+        path = CACHE / "durations" / f"{name}.json"
+        path.parent.mkdir()
+        path.write_text("{")
+        for _ in range(2):
+            self.assertEqual(queue.run_queue(resume=True), 1)
+            self.assertEqual(read(STATE)["errors"], {"1": "duration-limit"})
+            self.assertEqual(read(path), {"seconds": pipeline.MAX_SECONDS + 1})
+        record.assert_called_once()
+
     def players(self, letters, version, date="2026-01-01"):
         post = self.post()
         post["date_modified"] = version

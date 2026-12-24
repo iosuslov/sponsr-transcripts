@@ -1,7 +1,6 @@
 """Bounded, independent lanes for downloading/decoding, CUDA ASR and CPU diarization."""
 
 import ctypes
-import json
 import math
 import subprocess
 import sys
@@ -12,7 +11,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field
 from itertools import islice
 
-from .settings import CACHE, PAUSE, cache_key
+from .settings import CACHE, PAUSE, cache_key, read, write
 from .shared_pcm import decoded
 from .speech_source import LongerRecording, recording
 from .timed import words_for
@@ -31,18 +30,48 @@ def available_mb():
     return data[2] // (1024 * 1024)
 
 
+def valid_seconds(value):
+    # Keep integers as integers. A large JSON integer can overflow float conversion.
+    return (type(value) is int and value > 0) or (
+        isinstance(value, float) and math.isfinite(value) and value > 0
+    )
+
+
+def cached_seconds(path):
+    """An unreadable estimate is optional, even when the file already exists."""
+    try:
+        data = read(path)
+    except (OSError, ValueError, OverflowError, RecursionError):
+        return None
+    if isinstance(data, dict):
+        for field in ("duration", "seconds"):
+            value = data.get(field)
+            if valid_seconds(value):
+                return math.ceil(value)
+    return None
+
+
+def save_duration(path, seconds):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write(path, {"seconds": math.ceil(seconds)})
+
+
 def estimate(job):
     name = cache_key(job[0], job[2])
     for folder in ("durations", "turns", "sizes"):
-        path = CACHE / folder / (name + ".json")
-        if path.exists():
-            data = json.loads(path.read_text("utf8"))
-            seconds = data.get("duration") or data.get("seconds")
-            if seconds:
-                return math.ceil(seconds)
+        seconds = cached_seconds(CACHE / folder / (name + ".json"))
+        if seconds is not None:
+            return seconds
     duration = job[2].get("duration_video")
-    if duration:
-        return math.ceil(float(duration)) + 1
+    if isinstance(duration, str):
+        try:
+            duration = float(duration)
+        except (ValueError, OverflowError):
+            duration = None
+    if valid_seconds(duration):
+        # Allow the usual one-second margin without rejecting a track at the limit.
+        seconds = math.ceil(duration)
+        return seconds + 1 if seconds < MAX_SECONDS else seconds
     return 7200.0
 
 
@@ -74,13 +103,22 @@ def prepare(item):
     words = CACHE / "words" / (item.cache_key + ".json")
     turns = CACHE / "turns" / (item.cache_key + ".json")
     if words.exists() and turns.exists():
-        item.seconds = json.loads(turns.read_text("utf8"))["duration"]
-        return
-    source, item.seconds, item.mode = item.stack.enter_context(
-        recording(item.job, limit=item.seconds)
-    )
-    item.pcm = item.stack.enter_context(decoded(source, item.seconds))
-    print("DECODED", key, round(item.seconds), item.pcm[1], flush=True)
+        seconds = read(turns)["duration"]
+        if not valid_seconds(seconds):
+            raise ValueError("bad-duration")
+        if seconds > item.seconds:
+            raise LongerRecording(seconds)
+        item.seconds = seconds
+    else:
+        source, item.seconds, item.mode = item.stack.enter_context(
+            recording(item.job, limit=item.seconds)
+        )
+        item.pcm = item.stack.enter_context(decoded(source, item.seconds))
+        print("DECODED", key, round(item.seconds), item.pcm[1], flush=True)
+    # Never replace a damaged estimate with a guess from the feed or the default.
+    path = CACHE / "durations" / f"{item.cache_key}.json"
+    if path.is_file() and cached_seconds(path) is None:
+        save_duration(path, item.seconds)
 
 
 def recognize(item, model, attempt):
@@ -210,11 +248,12 @@ def run_pass(jobs, active, model, attempt, finish, fail, heartbeat):
                         # No media has been downloaded yet. Resize and reschedule.
                         item.stack.close()
                         del active[item.key]
-                        directory = CACHE / "durations"
-                        directory.mkdir(parents=True, exist_ok=True)
-                        (directory / f"{item.cache_key}.json").write_text(
-                            json.dumps({"seconds": e.seconds}), "utf8"
-                        )
+                        path = CACHE / "durations" / f"{item.cache_key}.json"
+                        try:
+                            save_duration(path, e.seconds)
+                        except OSError as exc:
+                            fail(item.key, exc)
+                            continue
                         if e.seconds > MAX_SECONDS:
                             fail(item.key, ValueError("duration-limit"))
                         else:
