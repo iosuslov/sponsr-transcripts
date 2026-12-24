@@ -171,6 +171,92 @@ class Workflow(unittest.TestCase):
         self.assertEqual([k for k, _, _ in selected(self.cfg)], ["1"])
         self.assertEqual(selected(self.cfg)[0][1]["src"], "/test")
 
+    def test_unversioned_addition_and_removal_reach_queue_and_verify(self):
+        record = self.offline_queue()
+        first = dict(self.post(), text={"text": ""})
+        second = dict(self.post(2), text={"text": '<iframe src="/B"></iframe>'})
+        self.feed([first, second])
+        jobs = selected(self.cfg)
+        self.assertEqual([k for k, _, _ in jobs], ["2"])
+        self.cache_speech(cache_key("2", jobs[0][2]), "B")
+        first["text"]["text"] = '<iframe src="/A"></iframe>'
+        self.feed([first, second])
+        jobs = selected(self.cfg)
+        self.assertEqual([k for k, _, _ in jobs], ["1", "2"])
+        self.cache_speech(cache_key("1", jobs[0][2]), "A")
+        self.assertEqual(queue.run_queue(), 0)
+        self.assertEqual(read(STATE)["completed"], 2)
+        self.assertIsNone(verify())
+        first["text"]["text"] = ""
+        self.feed([first, second])
+        self.assertEqual([k for k, _, _ in selected(self.cfg)], ["2"])
+        self.assertEqual(queue.run_queue(), 0)
+        self.assertIsNone(verify())
+        record.assert_not_called()
+
+    def test_unchanged_version_skips_details_but_uses_full_feed(self):
+        for version in (2, "1746543210", "2026-01-02T04:05:06+03:00"):
+            with self.subTest(version=version):
+                one = dict(self.post(), date_modified=version)
+                two = dict(self.post(2), date_modified=version, text={"text": ""})
+                self.feed([one, two])
+                # feed() supplies only one response. Any extra request would fail.
+                self.feed([dict(one, text_truncated=True), dict(two, text=None)])
+                self.assertEqual([k for k, _, _ in selected(self.cfg)], ["1"])
+                one["text"]["text"] = '<iframe src="/changed"></iframe>'
+                self.feed([one, two])
+                self.assertEqual(selected(self.cfg)[0][1]["src"], "/changed")
+
+    def test_unreliable_version_or_players_force_detail_request(self):
+        path = CACHE / "signed.json"
+        detail = dict(self.post(), text={"text": '<iframe src="/new"></iframe>'})
+        del detail["text_truncated"]
+        for invalid in (None, "", " ", "invalid", 0, -1, False, True, [], {}, float("inf")):
+            with self.subTest(version=invalid):
+                post = dict(self.post(), date_modified=invalid)
+                self.feed([post])
+                self.refresh(
+                    self.page([dict(post, text_truncated=True)]),
+                    self.response(available=True, post=dict(detail, date_modified=1)),
+                )
+                self.assertEqual(selected(self.cfg)[0][1]["src"], "/new")
+                self.assertIsNone(read(path)["items"][0]["date_modified"])
+        for bad in (
+            {"date_modified": True},
+            {"players": [{}]},
+            {"players": [{"src": 1}]},
+            {"players": {}},
+        ):
+            with self.subTest(bad=bad):
+                post = dict(self.post(), date_modified=1)
+                self.feed([post])
+                snapshot = read(path)
+                snapshot["items"][0].update(bad)
+                write(path, snapshot)
+                self.refresh(
+                    self.page([dict(post, text={})]), self.response(available=True, post=detail)
+                )
+                self.assertEqual(selected(self.cfg)[0][1]["src"], "/new")
+
+    def test_incomplete_text_never_erases_players(self):
+        self.feed([self.post()])
+        path = CACHE / "signed.json"
+        before = path.read_bytes()
+        page = self.page([dict(self.post(), text={"other": "preview"})])
+        for bad in ({"text": None}, {"text": {"text": []}}, {"text_truncated": True}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.refresh(page, self.response(available=True, post=dict(self.post(), **bad)))
+            self.assertEqual(path.read_bytes(), before)
+
+    def test_numeric_truncation_flags(self):
+        post = dict(self.post(), text_truncated=0)
+        self.feed([post])
+        detail = dict(post, text={"text": '<iframe src="/new"></iframe>'})
+        self.refresh(
+            self.page([dict(post, text_truncated=1)]), self.response(available=True, post=detail)
+        )
+        self.assertEqual(selected(self.cfg)[0][1]["src"], "/new")
+
     def cache_speech(self, name, text="Добрый день."):
         for folder, data in (
             ("words", {"words": [[0, 2, text]]}),

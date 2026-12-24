@@ -4,12 +4,12 @@ import json
 import math
 import re
 import time
-from datetime import date
+from datetime import date, datetime
 from urllib.parse import urljoin
 
 from .selection import SNAPSHOT_VERSION, catalog
 from .settings import CACHE, settings, workspace_lock, write
-from .video import extract_players, valid_players
+from .video import extract_players, player_url, valid_players
 
 
 def extract(html):
@@ -34,6 +34,77 @@ def get(ctx, url):
         finally:
             response.dispose()
     raise RuntimeError(f"Sponsr HTTP {response.status}. Проверьте канал и авторизацию.")
+
+
+def version(value):
+    """Keep comparable modification timestamps, never booleans or empty sentinels."""
+    if type(value) is int and value > 0:
+        return value
+    if isinstance(value, float) and math.isfinite(value) and value > 0:
+        return value
+    if isinstance(value, str):
+        if value.isascii() and value.isdecimal():
+            return value if value.strip("0") else None
+        try:
+            datetime.fromisoformat(value)
+        except ValueError:
+            return None
+        return value
+    return None
+
+
+def full_text(post, *, detail=False):
+    truncated = post.get("text_truncated", False if detail else None)
+    if truncated is not False and truncated != 0:
+        return None
+    text = post.get("text")
+    if isinstance(text, dict) and isinstance(text.get("text"), str):
+        return text["text"]
+    return None
+
+
+def reusable(previous, item):
+    if (
+        not previous.get("available")
+        or item["date_modified"] is None
+        or version(previous.get("date_modified")) != item["date_modified"]
+        or not valid_players(previous.get("players"))
+    ):
+        return False
+    try:
+        for frame in previous["players"]:
+            player_url(frame, item["url"])
+    except ValueError:
+        return False
+    return True
+
+
+def post_players(ctx, post, item, previous, project):
+    text = full_text(post)
+    if text is not None:
+        return extract_players(text)
+    if reusable(previous, item):
+        return previous["players"]
+
+    detail = extract(get(ctx, item["url"]))
+    post = detail["post"]
+    text = full_text(post, detail=True)
+    modified = version(post.get("date_modified"))
+    i = int(item["id"])
+    if (
+        int(post["id"]) != i
+        or (post.get("project_id") is not None and int(post["project_id"]) != project)
+        or (
+            modified is not None
+            and item["date_modified"] is not None
+            and modified != item["date_modified"]
+        )
+        or not post.get("available")
+        or not detail.get("available")
+        or text is None
+    ):
+        raise ValueError(f"Пост {i} недоступен целиком.")
+    return extract_players(text)
 
 
 def refresh(ctx, cfg):
@@ -68,10 +139,8 @@ def refresh(ctx, cfg):
                 raise ValueError(f"Повтор поста {i}. Повторите scan.")
             if int(post["project_id"]) != project:
                 raise ValueError("Project mismatch")
-            item = {
-                k: post.get(k)
-                for k in ["id", "date", "title", "available", "date_modified", "duration_video"]
-            }
+            item = {k: post.get(k) for k in ["id", "date", "title", "available", "duration_video"]}
+            item["date_modified"] = version(post.get("date_modified"))
             item["url"] = urls.get(i, cfg.url + str(i) + "/")
             if not item["url"].startswith(cfg.url):
                 raise ValueError("Unexpected URL")
@@ -84,31 +153,7 @@ def refresh(ctx, cfg):
                 raise ValueError(f"Неполные данные поста {i}.")
             # The first ten characters are used as part of the output filename.
             date.fromisoformat(item["date"][:10])
-            if (
-                i in old
-                and old[i].get("available")
-                and old[i].get("date_modified") == item["date_modified"]
-                and valid_players(old[i].get("players"))
-            ):
-                item["players"] = old[i]["players"]
-                continue
-            if post.get("text_truncated") is not False or not post.get("text"):
-                detail = extract(get(ctx, item["url"]))
-                post = detail["post"]
-                if (
-                    int(post["id"]) != i
-                    or (post.get("project_id") is not None and int(post["project_id"]) != project)
-                    or (
-                        post.get("date_modified") is not None
-                        and item["date_modified"] is not None
-                        and post["date_modified"] != item["date_modified"]
-                    )
-                    or not post.get("available")
-                    or not detail.get("available")
-                    or post.get("text_truncated")
-                ):
-                    raise ValueError(f"Пост {i} недоступен целиком.")
-            item["players"] = extract_players((post.get("text") or {}).get("text") or "")
+            item["players"] = post_players(ctx, post, item, old.get(i, {}), project)
         print(f"Страница {n}/{pages} · {len(rows)}/{total}", flush=True)
         if n >= pages:
             break
