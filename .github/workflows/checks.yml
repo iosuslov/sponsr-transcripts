@@ -1,0 +1,29 @@
+name: Checks
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  offline-tests:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install test dependencies
+        shell: pwsh
+        run: |
+          $packages = Get-Content requirements.txt | Where-Object { $_ -match '^(beautifulsoup4|requests|imageio-ffmpeg|numpy)==' }
+          python -m pip install $packages ruff==0.15.0
+      - name: Lint
+        run: python -m ruff check sponsr_transcripts tests
+      - name: Formatting
+        run: python -m ruff format --check sponsr_transcripts tests
+      - name: Test synthetic data
+        run: python -X utf8 -m unittest discover -s tests -v

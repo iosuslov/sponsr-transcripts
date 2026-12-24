@@ -1,0 +1,22 @@
+# Only source, documentation, tests and public configuration belong in Git.
+# In particular, never include .cache, .local, .models, .venv, config.toml,
+# archive, transcripts, browser profiles, cookies or logs.
+*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/config.example.toml
+!/requirements.txt
+!/sponsr.cmd
+!/resume-transcription.cmd
+!/pyproject.toml
+!/docs/
+!/docs/*.md
+!/sponsr_transcripts/
+!/sponsr_transcripts/*.py
+!/sponsr_transcripts/index.html
+!/tests/
+!/tests/test_*.py
+!/.github/
+!/.github/workflows/
+!/.github/workflows/checks.yml

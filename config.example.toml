@@ -1,0 +1,7 @@
+# Скопируйте в config.toml и замените example на часть адреса после sponsr.ru/
+channel = "example"
+title = "Мои расшифровки"
+# Профиль Chrome для этого проекта. Поддерживаются переменные Windows.
+profile = ".local/chrome"
+skip_ote = false
+keep = []
