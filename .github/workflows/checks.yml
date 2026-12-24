@@ -5,22 +5,26 @@ on: [push, pull_request]
 permissions:
   contents: read
 
+concurrency:
+  group: checks-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   offline-tests:
     runs-on: windows-latest
     timeout-minutes: 12
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Install test dependencies
         shell: pwsh
         run: |
           $packages = Get-Content requirements.txt | Where-Object { $_ -match '^(beautifulsoup4|requests|imageio-ffmpeg|numpy)==' }
-          python -m pip install $packages ruff==0.15.0
+          python -m pip install --only-binary=:all: $packages ruff==0.15.0
       - name: Lint
         run: python -m ruff check sponsr_transcripts tests
       - name: Formatting
