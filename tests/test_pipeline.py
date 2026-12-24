@@ -13,7 +13,7 @@ from sponsr_transcripts.selection import in_scope
 
 
 def job(i, duration=1800):
-    return (str(i), None, {"duration_video": duration})
+    return (str(i), None, {"duration_video": duration, "player_id": "demo"})
 
 
 class Pipeline(unittest.TestCase):
@@ -138,7 +138,7 @@ class Pipeline(unittest.TestCase):
         )
 
     def test_resume_reuses_completed_lane(self):
-        path = p.CACHE / "turns" / "0.json"
+        path = p.CACHE / "turns" / "0-demo.json"
         path.parent.mkdir()
         path.write_text("{}")
         recognized = []
@@ -151,7 +151,7 @@ class Pipeline(unittest.TestCase):
 
     def test_cached_and_pause(self):
         for folder in ("words", "turns"):
-            path = p.CACHE / folder / "0.json"
+            path = p.CACHE / folder / "0-demo.json"
             path.parent.mkdir()
             path.write_text("{}")
         self.simulate(1, lambda w: None, lambda *_: self.fail(), lambda *_: self.fail())
@@ -211,7 +211,9 @@ class Pipeline(unittest.TestCase):
             patch.object(src, "tracks", return_value=("player", 30001, [])),
         ):
             with self.assertRaises(src.LongerRecording):
-                with src.recording(("test", None, {"url": "local"}), limit=30000):
+                with src.recording(
+                    ("test", None, {"url": "local", "player_id": "demo"}), limit=30000
+                ):
                     self.fail()
             fetch.assert_not_called()
 

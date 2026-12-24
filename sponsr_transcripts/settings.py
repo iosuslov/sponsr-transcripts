@@ -78,3 +78,8 @@ def now():
 
 def prefix(key, row):
     return OUT / (row["date"][:10] + "_" + key)
+
+
+def cache_key(key, row):
+    """A positional key alone can refer to a different player after scan."""
+    return f"{key}-{row['player_id']}"

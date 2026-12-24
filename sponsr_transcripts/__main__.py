@@ -30,20 +30,23 @@ def status():
 
 
 def verify():
-    from .selection import selected
+    from .selection import dashboard_items, selected
     from .validation import validate
 
     jobs = selected(settings())
     s = read(STATE)
-    rows = json.loads((OUT / "catalog.js").read_text("utf8").split("=", 1)[1].rstrip(";\r\n"))
+    catalog = json.loads((OUT / "catalog.js").read_text("utf8").split("=", 1)[1].rstrip(";\r\n"))
     dashboard = json.loads((OUT / "status.js").read_text("utf8").split("=", 1)[1].rstrip(";\r\n"))
-    expected = {k: prefix(k, r).name for k, _, r in jobs}
     ok = 0
     for k, _, r in jobs:
         try:
             meta = read(PROOF / f"{k}.json")
+            if not r["player_id"] or meta.get("player_id") != r["player_id"]:
+                print(k, "Источник расшифровки неизвестен или изменился.")
+                continue
             if (
                 meta != s["done"].get(k)
+                or meta.get("base") != prefix(k, r).name
                 or not meta["diarized"]
                 or validate(prefix(k, r), r["title"]) != meta["chars"]
             ):
@@ -53,9 +56,10 @@ def verify():
             print(k, type(exc).__name__)
     print(f"Проверено пар TXT и HTML: {ok}/{len(jobs)}")
     consistent = (
-        len(rows) == len(jobs) == s["completed"] == s["total"] == ok
-        and {r["key"]: r["base"] for r in rows} == expected
-        and set(s["done"]) == set(expected)
+        len(jobs) == s["completed"] == s["total"] == ok
+        and s.get("catalog_id")
+        and catalog == dict(id=s["catalog_id"], items=dashboard_items(jobs))
+        and set(s["done"]) == {k for k, _, _ in jobs}
         and dashboard == s
         and s["state"] == "complete"
         and not s["errors"]

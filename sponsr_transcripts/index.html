@@ -27,9 +27,10 @@ input{flex:auto}nav{margin-bottom:14px}
 <div id="num" class="muted"></div><main id="list"></main>
 <script src="catalog.js"></script><script src="status.js"></script><script>
 const el=id=>document.getElementById(id), q=el('q'), filter=el('filter'), year=el('year');
+const entries=window.catalog?.items||[];
 const norm=s=>s.toLowerCase().replaceAll('ё','е').replace(/\s+/g,' ').trim();
 const node=(tag,cls,text)=>{const n=document.createElement(tag);n.className=cls;n.textContent=text;return n};
-for(const y of new Set(catalog.map(x=>x.date.slice(0,4))))year.add(new Option(y,y));
+for(const y of new Set(entries.map(x=>x.date.slice(0,4))))year.add(new Option(y,y));
 function workLabel(item) {
  const stages=item.stages, labels=[];
  if(stages.prepare==='running')return 'Загрузка и подготовка';
@@ -40,10 +41,17 @@ function workLabel(item) {
  if(stages.asr==='done'&&stages.voices==='waiting')return 'Ожидает разделения голосов';
  return stages.prepare==='waiting'?'Ожидает загрузки':'Подготовлено';
 }
+function synced(){return window.catalog?.id && catalog.id===window.state?.catalog_id}
 function render(){
- const s=window.state, current=catalog.find(r=>r.key===s.current), completed=s.completed;
- el('summary').textContent='Готово '+completed+' из '+catalog.length+' · '+(s.seconds/3600).toFixed(1).replace('.',',')+' ч записей';
- el('bar').max=catalog.length;el('bar').value=completed;
+ if(!synced()){
+   el('summary').textContent='Каталог и статус не совпадают. Обновите страницу после запуска очереди.';
+   el('bar').value=0;
+   for(const id of ['active','parallel','stamp','num','list'])el(id).replaceChildren();
+   return;
+ }
+ const s=window.state, current=entries.find(r=>r.key===s.current), completed=s.completed;
+ el('summary').textContent='Готово '+completed+' из '+entries.length+' · '+(s.seconds/3600).toFixed(1).replace('.',',')+' ч записей';
+ el('bar').max=entries.length;el('bar').value=completed;
  const labels={diarizing:'Разделение голосов',saved:'Сохранено',loading:'Запуск Whisper',preparing:'Подготовка',transcribing:'Распознавание',retry:'Повторная попытка позже',complete:'Все расшифровки готовы',paused:'Пауза',incomplete:'Есть необработанные выпуски'};
  el('active').textContent=(labels[s.state]||s.state)+(current?' · '+current.title:'')+(s.state==='transcribing'?' · '+s.percent+'%':'');
  const lanes=Object.values(s.lanes||{}), running=stage=>lanes.filter(x=>x.stages[stage]==='running').length;
@@ -55,7 +63,7 @@ function render(){
    el('active').textContent='Статус не обновлялся '+minutes+' мин. Проверьте очередь командой sponsr.cmd status.';
    el('parallel').textContent='';
  }
- const terms=norm(q.value).split(' '), results=catalog.filter(r=>r.date.startsWith(year.value)&&terms.every(t=>norm(r.title).includes(t))&&
+ const terms=norm(q.value).split(' '), results=entries.filter(r=>r.date.startsWith(year.value)&&terms.every(t=>norm(r.title).includes(t))&&
  (filter.value==='all'||(filter.value==='done'?s.done[r.key]:filter.value==='todo'?!s.done[r.key]:s.errors[r.key])));
  const rank=r=>s.lanes?.[r.key]?3:s.done[r.key]?2:s.pending?.includes(r.key)?1:0;
  results.sort((a,b)=>rank(b)-rank(a)||Number(b.key===s.current)-Number(a.key===s.current));
@@ -71,6 +79,6 @@ function render(){
  }
 }
 for(const c of [q,filter,year])c.oninput=render;
-render();setInterval(()=>{if(document.hidden||state.state==='complete')return;const js=document.createElement('script');js.src='status.js?v='+Date.now();
+render();setInterval(()=>{if(document.hidden||(synced()&&state.state==='complete'))return;const js=document.createElement('script');js.src='status.js?v='+Date.now();
 js.onload=()=>{js.remove();render()};js.onerror=()=>{js.remove();render()};document.head.append(js)},20000);
 </script></body></html>

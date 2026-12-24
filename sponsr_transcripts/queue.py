@@ -7,11 +7,24 @@ import time
 import traceback
 from html import escape
 from pathlib import Path
+from uuid import uuid4
 
 from .dialogue import format_dialogue, speakers
 from .pipeline import MAX_ACTIVE, MAX_SECONDS, PAUSE, VOICE_WORKERS, run_pass
-from .selection import selected
-from .settings import CACHE, OUT, PROOF, STATE, now, prefix, read, settings, workspace_lock, write
+from .selection import dashboard_items, selected
+from .settings import (
+    CACHE,
+    OUT,
+    PROOF,
+    STATE,
+    cache_key,
+    now,
+    prefix,
+    read,
+    settings,
+    workspace_lock,
+    write,
+)
 from .transcript import write_text
 from .validation import validate
 from .video import describe
@@ -19,6 +32,7 @@ from .whisper_local import load
 
 BACKUP = CACHE / "before-diarization"
 STAGE = CACHE / "speaker-stage"
+catalog_id = None
 
 
 def publish_status(path, content):
@@ -42,6 +56,7 @@ def publish_status(path, content):
 def report(state, key="", percent=0):
     data = dict(
         state=state,
+        catalog_id=catalog_id,
         updated=now(),
         total=len(queue),
         completed=len(done),
@@ -66,10 +81,12 @@ def report(state, key="", percent=0):
 def finish(key, row, seconds, mode):
     title = row["title"]
     path = prefix(key, row)
-    turns = read(CACHE / "turns" / f"{key}.json")
+    name = cache_key(key, row)
+    proof = PROOF / f"{key}.json"
+    turns = read(CACHE / "turns" / f"{name}.json")
     if abs(turns["duration"] - seconds) > max(3, 0.001 * seconds):
         raise ValueError("voice-duration")
-    words_path = CACHE / "words" / f"{key}.json"
+    words_path = CACHE / "words" / f"{name}.json"
     if len(speakers(turns["turns"])) == 1 and key in previous and not previous[key].get("diarized"):
         count = validate(path, title)
         num = 1
@@ -81,6 +98,8 @@ def finish(key, row, seconds, mode):
         ready = STAGE / path.name
         write_text(body, title, ready)
         count = validate(ready, title)
+        # An interruption during publication must not leave a proof for another pair.
+        proof.unlink(missing_ok=True)
         for ext in [".txt", ".html"]:
             ready.with_suffix(ext).replace(path.with_suffix(ext))
     meta = dict(
@@ -88,11 +107,13 @@ def finish(key, row, seconds, mode):
         chars=count,
         finished=now(),
         source=mode,
+        player_id=row["player_id"],
+        base=path.name,
         diarized=True,
         speakers=num,
         revision=2,
     )
-    write(PROOF / f"{key}.json", meta)
+    write(proof, meta)
     done[key] = meta
     errors.pop(key, None)
     words_path.unlink(missing_ok=True)
@@ -158,7 +179,7 @@ def run_queue(resume=False):
 
 
 def process_queue():
-    global done, errors, active, previous
+    global done, errors, active, previous, catalog_id
     print(
         "QUEUE",
         len(queue),
@@ -171,10 +192,9 @@ def process_queue():
         VOICE_WORKERS,
         flush=True,
     )
-    catalog = [
-        dict(key=k, title=r["title"], date=r["date"][:10], url=r["url"], base=prefix(k, r).name)
-        for k, t, r in queue
-    ]
+    # status.js can remain locked across several runs, even when a player returns.
+    catalog_id = uuid4().hex
+    catalog = dict(id=catalog_id, items=dashboard_items(queue))
     if not publish_status(
         OUT / "catalog.js", "window.catalog=" + json.dumps(catalog, ensure_ascii=False) + ";"
     ):
@@ -185,10 +205,12 @@ def process_queue():
     previous = {}
     for key, t, r in queue:
         proof = PROOF / f"{key}.json"
-        if proof.exists():
+        if r["player_id"] and proof.exists():
             try:
                 meta = read(proof)
                 path = prefix(key, r)
+                if meta.get("player_id") != r["player_id"] or meta.get("base") != path.name:
+                    continue
                 if validate(path, r["title"]) != meta["chars"]:
                     continue
                 if meta.get("diarized") and (meta.get("revision") == 2 or meta["speakers"] == 1):
@@ -203,14 +225,20 @@ def process_queue():
                 pass
     errors = {
         k: "repetition"
-        for k, _, _ in queue
-        if k not in done and (CACHE / "repeat_check" / k).exists()
+        for k, _, r in queue
+        if k not in done and (CACHE / "repeat_check" / cache_key(k, r)).exists()
     }
     # Export fully processed jobs before reserving space for new audio.
     cached = {
         p.stem for p in (CACHE / "words").glob("*.json") if (CACHE / "turns" / p.name).is_file()
     }
-    queue.sort(key=lambda j: (j[0] not in cached, j[0] not in previous, j[0] not in errors))
+    queue.sort(
+        key=lambda j: (
+            cache_key(j[0], j[2]) not in cached,
+            j[0] not in previous,
+            j[0] not in errors,
+        )
+    )
     report("loading")
     if PAUSE.exists():
         report("paused")

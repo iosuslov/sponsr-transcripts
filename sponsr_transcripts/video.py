@@ -1,5 +1,6 @@
 """Read Kinescope audio tracks for accessible posts. No video downloader."""
 
+import hashlib
 import json
 import re
 import subprocess
@@ -57,10 +58,17 @@ def page(url, ref):
     return request(url, ref).content.decode()
 
 
+def player_url(iframe, ref):
+    src = iframe.get("src") or iframe.get("data-url")
+    if not src or not src.strip():
+        raise ValueError("missing-player")
+    return urljoin(ref, src)
+
+
 def tracks(iframe, ref, *, audio_only=False):
     if not audio_only:
         raise ValueError("audio-only")
-    player = urljoin(ref, iframe.get("src") or iframe.get("data-url"))
+    player = player_url(iframe, ref)
     if urlsplit(player).hostname == "sponsr.ru":
         t = BeautifulSoup(page(player, ref), "html.parser").iframe
         if not t:
@@ -112,7 +120,15 @@ def jobs(rows):
         doc = BeautifulSoup((read(f).get("text") or {}).get("text") or "", "html.parser")
         for n, iframe in enumerate(doc.select("iframe"), 1):
             key = str(i) if n == 1 else f"{i}_{n}"
-            yield key, iframe, row
+            # Keep query parameters in the identity since they can select the recording.
+            try:
+                url = player_url(iframe, row["url"])
+            except ValueError:
+                # Leave the invalid entry visible as an individual queue error.
+                player_id = None
+            else:
+                player_id = hashlib.sha256(url.encode()).hexdigest()
+            yield key, iframe, dict(row, player_id=player_id)
 
 
 def describe(e):

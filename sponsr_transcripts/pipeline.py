@@ -12,7 +12,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field
 from itertools import islice
 
-from .settings import CACHE, PAUSE
+from .settings import CACHE, PAUSE, cache_key
 from .shared_pcm import decoded
 from .speech_source import LongerRecording, recording
 from .timed import words_for
@@ -32,8 +32,9 @@ def available_mb():
 
 
 def estimate(job):
+    name = cache_key(job[0], job[2])
     for folder in ("durations", "turns", "sizes"):
-        path = CACHE / folder / (job[0] + ".json")
+        path = CACHE / folder / (name + ".json")
         if path.exists():
             data = json.loads(path.read_text("utf8"))
             seconds = data.get("duration") or data.get("seconds")
@@ -60,14 +61,18 @@ class Work:
     def key(self):
         return self.job[0]
 
+    @property
+    def cache_key(self):
+        return cache_key(self.key, self.job[2])
+
     def view(self):
         return dict(stages=dict(self.stages), percent=self.percent, seconds=self.seconds)
 
 
 def prepare(item):
     key = item.key
-    words = CACHE / "words" / (key + ".json")
-    turns = CACHE / "turns" / (key + ".json")
+    words = CACHE / "words" / (item.cache_key + ".json")
+    turns = CACHE / "turns" / (item.cache_key + ".json")
     if words.exists() and turns.exists():
         item.seconds = json.loads(turns.read_text("utf8"))["duration"]
         return
@@ -82,7 +87,7 @@ def recognize(item, model, attempt):
     def progress(value):
         item.percent = value
 
-    words_for(model, item.pcm, item.key, item.seconds, attempt, progress)
+    words_for(model, item.pcm, item.cache_key, item.seconds, attempt, progress)
     item.percent = 100
 
 
@@ -97,7 +102,7 @@ def separate(item):
             "-m",
             "sponsr_transcripts.voice_job",
             name,
-            item.key,
+            item.cache_key,
             str(item.seconds),
             str(size),
         ],
@@ -145,6 +150,9 @@ def execute(item, stage, func, args):
 def run_pass(jobs, active, model, attempt, finish, fail, heartbeat):
     pending = deque()
     for job in jobs:
+        if not job[2]["player_id"]:
+            fail(job[0], ValueError("missing-player"))
+            continue
         seconds = estimate(job)
         if seconds > MAX_SECONDS:
             fail(job[0], ValueError("duration-limit"))
@@ -204,7 +212,7 @@ def run_pass(jobs, active, model, attempt, finish, fail, heartbeat):
                         del active[item.key]
                         directory = CACHE / "durations"
                         directory.mkdir(parents=True, exist_ok=True)
-                        (directory / f"{item.key}.json").write_text(
+                        (directory / f"{item.cache_key}.json").write_text(
                             json.dumps({"seconds": e.seconds}), "utf8"
                         )
                         if e.seconds > MAX_SECONDS:
@@ -218,9 +226,9 @@ def run_pass(jobs, active, model, attempt, finish, fail, heartbeat):
                     else:
                         item.stages[stage] = "done"
                         if stage == "prepare":
-                            if not (CACHE / "turns" / f"{item.key}.json").is_file():
+                            if not (CACHE / "turns" / f"{item.cache_key}.json").is_file():
                                 submit(item, "voices", separate)
-                            if not (CACHE / "words" / f"{item.key}.json").is_file():
+                            if not (CACHE / "words" / f"{item.cache_key}.json").is_file():
                                 submit(item, "asr", recognize, model, attempt)
                     # A failed lane cannot close the mapping while its sibling reads it.
                     if not any(w is item for w, _ in futures.values()):

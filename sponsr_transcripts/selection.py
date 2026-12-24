@@ -2,7 +2,7 @@
 
 import re
 
-from .settings import CACHE, read
+from .settings import CACHE, prefix, read
 from .video import jobs
 
 OTE = re.compile(r"^\s*(?:[ОO][ТT][ЕE]\b|оперативно[-–— ]тактический\s+еженедельник\b)", re.I)
@@ -31,3 +31,17 @@ def selected(cfg):
     if not queue:
         raise ValueError("Нет доступных выпусков. Проверьте вход, подписку и фильтры.")
     return queue
+
+
+def dashboard_items(jobs):
+    return [
+        dict(
+            key=k,
+            title=r["title"],
+            date=r["date"][:10],
+            url=r["url"],
+            base=prefix(k, r).name,
+            player_id=r["player_id"],
+        )
+        for k, _, r in jobs
+    ]

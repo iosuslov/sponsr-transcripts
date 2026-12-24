@@ -11,7 +11,7 @@ from pathlib import Path
 
 import requests
 
-from .settings import CACHE, read
+from .settings import CACHE, cache_key, read
 from .video import PART, VIDEO, check, ffmpeg, part, tracks
 
 
@@ -50,10 +50,11 @@ def check_duration(seconds, limit):
 @contextlib.contextmanager
 def recording(job, *, limit=math.inf):
     key, t, r = job
-    for local in (VIDEO / f"{key}.mp4", PART / f"{key}.mp4"):
+    name = cache_key(key, r)
+    for local in (VIDEO / f"{name}.mp4", PART / f"{name}.mp4"):
         if not local.is_file():
             continue
-        seconds = r.get("duration_video") or read(CACHE / "sizes" / f"{key}.json")["seconds"]
+        seconds = r.get("duration_video") or read(CACHE / "sizes" / f"{name}.json")["seconds"]
         seconds = float(seconds)
         check_duration(seconds, limit)
         check(local, seconds)
